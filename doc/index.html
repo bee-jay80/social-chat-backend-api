@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Social Chat Backend API - Implementation Guide</title>
+  <style>
+    body { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial; line-height:1.6; color:#111; padding:24px; max-width:1000px; margin:auto; }
+    header h1 { margin:0 0 8px 0; }
+    pre { background:#0f1724; color:#e6eef8; padding:12px; overflow:auto; border-radius:6px; }
+    code { background:#3334357e; padding:2px 4px; border-radius:4px; font-family: monospace; }
+    section { margin:20px 0; }
+    .note { background:#fff7dd; padding:8px 12px; border-left:4px solid #f6c84c; border-radius:4px; }
+    .grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+    table { width:100%; border-collapse:collapse; }
+    th,td { text-align:left; padding:8px; border-bottom:1px solid #e6e6e6; }
+    .muted { color:#555; font-size:0.95em; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Social Chat Backend API — Implementation Guide</h1>
+    <p class="muted">A clear, practical, and production-minded reference for building a Django REST Framework (DRF) social chat backend (authentication, profiles, friends, 1–1 chat). Use this as your team spec.</p>
+  </header>
+
+  <section>
+    <h2>Quick Overview</h2>
+    <p>This guide describes a recommended architecture, database models, REST endpoints, security measures, testing checklist, and extension ideas. It favors Django + Django REST Framework with JWT auth and optional Django Channels for realtime chat.</p>
+  </section>
+
+  <section>
+    <h2>Goals & Core Features</h2>
+    <ul>
+      <li>Authentication: Register / Login / Logout / Refresh (JWT)</li>
+      <li>Profile management: OneToOne profile, user metadata</li>
+      <li>Friend system: FriendRequest workflow + accepted friendships</li>
+      <li>Chat: 1–1 conversations and messages (REST design, Channels optional)</li>
+      <li>Safety & performance: permissions, pagination, indexing, rate-limits</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Tech Stack Recommendations</h2>
+    <ul>
+      <li>Django (>=4.x), Django REST Framework</li>
+      <li>SimpleJWT (djangorestframework-simplejwt) for JWT</li>
+      <li>PostgreSQL (recommended)</li>
+      <li>Redis (for Channels and caching / rate-limiting)</li>
+      <li>Django Channels (optional) for WebSockets</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Project Layout (suggested)</h2>
+    <pre><code>project_root/
+├─ manage.py
+├─ requirements.txt
+├─ config/ (project settings)
+├─ accounts/        # auth: user model overrides, auth endpoints
+│  ├─ models.py
+│  ├─ serializers.py
+│  ├─ views.py
+│  └─ urls.py
+├─ profiles/        # Profile model & endpoints
+├─ friends/         # FriendRequests & friendship logic
+├─ chat/            # Conversations & message models + views
+└─ tests/           # unit & integration tests
+    </code></pre>
+  </section>
+
+  <section>
+    <h2>Data Model (concise)</h2>
+    <p>Core models and relationships:</p>
+    <ul>
+      <li><strong>User</strong> (Django built-in or custom). Email is unique identifier.</li>
+      <li><strong>Profile</strong>: OneToOne -> User. Contains username, age, phone, bio, picture.</li>
+      <li><strong>FriendRequest</strong>: sender (FK User), receiver (FK User), status (choices), created_at.</li>
+      <li><strong>Conversation</strong>: participants (M2M User), created_at.</li>
+      <li><strong>Message</strong>: conversation (FK), sender (FK), content, is_read, created_at, deleted (soft-delete optional).</li>
+    </ul>
+
+    <h3>Model sketch (Django ORM)</h3>
+    <pre><code>from django.db import models
+from django.conf import settings
+
+class Profile(models.Model):
+    user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    username = models.CharField(max_length=150, unique=True)
+    age = models.PositiveSmallIntegerField(null=True, blank=True)
+    GENDER_CHOICES = [('male','Male'), ('female','Female'), ('other','Other')]
+    gender = models.CharField(max_length=10, choices=GENDER_CHOICES, blank=True)
+    marital_status = models.CharField(max_length=20, blank=True)
+    phone_number = models.CharField(max_length=32, blank=True)
+    bio = models.TextField(blank=True)
+    profile_picture = models.ImageField(upload_to='profiles/', null=True, blank=True)
+
+class FriendRequest(models.Model):
+    sender = models.ForeignKey(settings.AUTH_USER_MODEL, related_name='sent_requests', on_delete=models.CASCADE)
+    receiver = models.ForeignKey(settings.AUTH_USER_MODEL, related_name='received_requests', on_delete=models.CASCADE)
+    STATUS = [('pending','pending'),('accepted','accepted'),('rejected','rejected')]
+    status = models.CharField(max_length=10, choices=STATUS, default='pending')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+class Conversation(models.Model):
+    participants = models.ManyToManyField(settings.AUTH_USER_MODEL, related_name='conversations')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+class Message(models.Model):
+    conversation = models.ForeignKey(Conversation, related_name='messages', on_delete=models.CASCADE)
+    sender = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    content = models.TextField()
+    is_read = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    # optional soft delete
+    deleted = models.BooleanField(default=False)
+    </code></pre>
+  </section>
+
+  <section>
+    <h2>Authentication — Best Practices</h2>
+    <ul>
+      <li>Use JWT for stateless auth: short-lived access token + long-lived refresh token.</li>
+      <li>Store passwords hashed via Django's default hasher (never store plaintext).</li>
+      <li>Use email as unique identifier where practical.</li>
+      <li>Protect write endpoints with `IsAuthenticated` and resource-specific permission checks.</li>
+      <li>Optional: implement JWT blacklist for logout (e.g. using SimpleJWT token blacklist).</li>
+    </ul>
+
+    <h3>Auth endpoints (HTTP)</h3>
+    <ul>
+      <li><code>POST /api/auth/register/</code> — register. Returns 201 and user id on success.</li>
+      <li><code>POST /api/auth/login/</code> — returns <code>{"access":"..","refresh":".."}</code> on 200.</li>
+      <li><code>POST /api/auth/logout/</code> — accept refresh token to blacklist (205 Reset Content).</li>
+      <li><code>POST /api/auth/token/refresh/</code> — exchange refresh for new access token.</li>
+    </ul>
+
+    <h3>Register payload example</h3>
+    <pre><code>{
+  "email": "john@example.com",
+  "password": "StrongPassword123",
+  "confirm_password": "StrongPassword123"
+}
+    </code></pre>
+  </section>
+
+  <section>
+    <h2>Profile Endpoints</h2>
+    <ul>
+      <li><code>POST /api/profile/</code> — Create profile (authenticated)</li>
+      <li><code>GET /api/profile/me/</code> — Get own profile</li>
+      <li><code>PATCH /api/profile/me/</code> — Update own profile</li>
+      <li><code>GET /api/profile/{user_id}/</code> — View another user's profile</li>
+    </ul>
+
+    <h3>Notes</h3>
+    <ul>
+      <li>Automatically create Profile on user registration via Django signals (`post_save` on User).</li>
+      <li>Enforce unique `username` at the Profile layer.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Friend System Endpoints & Rules</h2>
+    <p>Use a FriendRequest model workflow rather than immediate friendship toggling.</p>
+
+    <h3>Endpoints</h3>
+    <ul>
+      <li><code>POST /api/friends/request/</code> — send friend request. Payload: <code>{"receiver_id": 5}</code></li>
+      <li><code>POST /api/friends/accept/</code> — accept request. Payload: <code>{"request_id": 10}</code></li>
+      <li><code>POST /api/friends/reject/</code> — reject request.</li>
+      <li><code>GET /api/friends/</code> — list friends</li>
+      <li><code>GET /api/friends/requests/</code> — list pending requests</li>
+    </ul>
+
+    <h3>Validation rules</h3>
+    <ul>
+      <li>400 if sending a request to yourself.</li>
+      <li>400 if already friends.</li>
+      <li>400 if a pending request already exists between the two users.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Chat (1–1) — REST Design</h2>
+    <p>Design the REST API first; later add realtime features with Channels.</p>
+
+    <h3>Models recap</h3>
+    <p>Conversation (M2M users) and Message (FK to Conversation).</p>
+
+    <h3>Endpoints</h3>
+    <ul>
+      <li><code>POST /api/chat/start/</code> — start conversation. Payload: <code>{"user_id": 5}</code>. Rules: must be friends; cannot start with yourself; only one conversation per pair.</li>
+      <li><code>POST /api/chat/{conversation_id}/send/</code> — send message. Payload: <code>{"content":"Hello"}</code>. Returns 201.</li>
+      <li><code>GET /api/chat/{conversation_id}/messages/</code> — paginated messages; params: <code>?page=1&limit=20</code>.</li>
+      <li><code>GET /api/chat/conversations/</code> — list user's conversations</li>
+      <li><code>PATCH /api/chat/messages/{message_id}/read/</code> — mark as read</li>
+    </ul>
+
+    <h3>Permissions</h3>
+    <ul>
+      <li>Only participants can view conversation or messages.</li>
+      <li>Only friends may start a conversation.</li>
+      <li>Rate limit message-sending endpoints to avoid abuse.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Security & Operational Best Practices</h2>
+    <ul>
+      <li>Use HTTPS everywhere in production.</li>
+      <li>Validate content length (max message size), sanitize inputs as needed.</li>
+      <li>Index: add DB indexes on <code>Profile.username</code>, <code>FriendRequest.receiver</code>, <code>Conversation.created_at</code>, and <code>Message.conversation</code>.</li>
+      <li>Use pagination for message lists and conversation lists.</li>
+      <li>Implement rate-limits per-user (e.g., DRF throttling or Redis-backed limits).</li>
+      <li>Consider soft-delete for messages to support undo and audits.</li>
+      <li>Keep secrets out of the repo (use environment variables, Django-environ, or similar).</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Status Codes Reference</h2>
+    <table>
+      <thead><tr><th>Action</th><th>Status</th></tr></thead>
+      <tbody>
+        <tr><td>Created</td><td>201</td></tr>
+        <tr><td>Successful GET</td><td>200</td></tr>
+        <tr><td>Deleted</td><td>204</td></tr>
+        <tr><td>Invalid input</td><td>400</td></tr>
+        <tr><td>Unauthorized</td><td>401</td></tr>
+        <tr><td>Forbidden</td><td>403</td></tr>
+        <tr><td>Not found</td><td>404</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Testing Checklist</h2>
+    <ul>
+      <li>Register: valid and invalid (password mismatch, duplicate email).</li>
+      <li>Login: valid credentials, invalid credentials.</li>
+      <li>Friend flows: cannot add yourself; cannot add existing friend; accept/reject flows.</li>
+      <li>Chat: cannot start conversation with non-friend; only participants see messages.</li>
+      <li>Permission tests: authenticated access enforcement.</li>
+      <li>Integration: token refresh, logout (blacklist) behavior.</li>
+    </ul>
+
+    <h3>Example pytest markers</h3>
+    <pre><code>def test_register(client):
+    resp = client.post('/api/auth/register/', json={...})
+    assert resp.status_code == 201
+    </code></pre>
+  </section>
+
+  <section>
+    <h2>Advanced Ideas (next steps)</h2>
+    <ul>
+      <li>WebSocket typing indicators, presence, and online status (Django Channels + Redis).</li>
+      <li>Message soft-delete + per-user visibility.</li>
+      <li>Use UUIDs for public IDs to avoid integer enumeration.</li>
+      <li>Email verification flows and password reset.</li>
+      <li>Blocking system to prevent messages and friend requests from blocked users.</li>
+      <li>Search users with elasticsearch / postgres full-text indexes.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Quick Setup Commands (local dev)</h2>
+    <p class="muted">Assumes Python 3.10+, virtualenv or venv.</p>
+    <pre><code>python -m venv .venv
+source .venv/bin/activate  # or .venv\Scripts\activate on Windows
+pip install -r requirements.txt
+python manage.py migrate
+python manage.py runserver
+    </code></pre>
+  </section>
+
+  <section>
+    <h2>Example curl snippets</h2>
+    <pre><code># Register
+curl -X POST -H "Content-Type: application/json" -d '{"email":"john@example.com","password":"pw","confirm_password":"pw"}' http://localhost:8000/api/auth/register/
+
+# Login
+curl -X POST -H "Content-Type: application/json" -d '{"email":"john@example.com","password":"pw"}' http://localhost:8000/api/auth/login/
+    </code></pre>
+  </section>
+
+  <section>
+    <h2>Appendix — Implementation tips</h2>
+    <ul>
+      <li>Use DRF serializers for validation; keep business logic in services/managers where complex.</li>
+      <li>When accepting a friend request, update FriendRequest.status and create a symmetric friendship relation (or rely on FriendRequest.status == 'accepted' as the source of truth).</li>
+      <li>Prevent duplicate conversations by creating a canonical ordering of participant IDs and unique constraint on pair UUID (or use an explicit unique_together in a through table).</li>
+      <li>Keep queries efficient: prefetch related users and latest message for conversation listing.</li>
+    </ul>
+  </section>
+
+  <footer style="margin-top:32px; padding-top:12px; border-top:1px solid #eee;">
+    <p class="muted">File: <a href="index.html">index.html</a> — Share this document with your team as a single-file spec.</p>
+    <p>If you want, I can also generate starter Django apps (accounts, profiles, friends, chat) with models, serializers, views and tests. Would you like that?</p>
+  </footer>
+</body>
+</html>
